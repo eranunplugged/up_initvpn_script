@@ -7,10 +7,15 @@
 # <UDF name="VPN_TYPES" label=""  />
 # This scripts is executed first
 
-# Disable password expiration for root user
+# Disable password expiration for root user.
+# UNP-9444: the root password is random and is not kept anywhere (it used to be
+# 8 characters derived from the boot time). Nobody logs in with it: SSH accepts
+# Vault-signed certificates only, and the provider console can set a new one.
+# This runs before `set -x`, so the value never reaches the boot log.
 passwd -u root
-ROOT_PASSWD=$(date | md5sum | cut -c1-8)
-echo "root:$ROOT_PASSWD" | chpasswd
+ROOT_PASSWD=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-32)
+[ ${#ROOT_PASSWD} -ge 24 ] && echo "root:${ROOT_PASSWD}" | chpasswd
+unset ROOT_PASSWD
 chage -I -1 -m 0 -M 99999 -E -1 root
 
 # Allow different environments to use different branches.

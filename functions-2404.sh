@@ -111,11 +111,65 @@ function install_vault() {
 
 function install_up_ssh_certificate() {
   echo "# Installing ssh certificate"
-  curl -s -o /etc/ssh/trusted-user-ca-keys.pem ${UP_VAULT_ADDR}/v1/ssh-client-signer2/public_key
-  echo "TrustedUserCAKeys /etc/ssh/trusted-user-ca-keys.pem" >> /etc/ssh/sshd_config
+  local ca=/etc/ssh/trusted-user-ca-keys.pem
+  local ca_conf=/etc/ssh/sshd_config.d/50-up-ssh-ca.conf
+  local pw_conf=/etc/ssh/sshd_config.d/10-up-no-password-login.conf
+  local principals=/etc/ssh/auth_principals
+
+  # Trust the Vault SSH CA only if the download really is a public key. A failed
+  # download used to leave an error page in the .pem, and init-vpn-linode.sh
+  # skips this function once the file exists, so it was never fetched again.
+  if ! curl -sS --fail --retry 5 --retry-delay 3 --max-time 20 -o "${ca}" \
+         "${UP_VAULT_ADDR}/v1/ssh-client-signer2/public_key" ||
+     ! ssh-keygen -l -f "${ca}" >/dev/null 2>&1; then
+    echo "WARNING: could not fetch the SSH CA key from ${UP_VAULT_ADDR}; sshd left unchanged"
+    rm -f "${ca}"
+    return 0
+  fi
+  chmod 644 "${ca}"
+
+  # Who may log in to which account with a certificate (UNP-9444). root accepts the
+  # class principals vpn-admin and sre; "root" itself stays listed until the fleet
+  # drops it. Every other login account accepts only its own name, as before.
+  mkdir -p "${principals}"
+  printf 'root\nvpn-admin\nsre\n' > "${principals}/root"
+  local u
+  for u in $(awk -F: '$7 ~ /(bash|sh|zsh)$/ && $1 != "root" {print $1}' /etc/passwd); do
+    [ -f "${principals}/${u}" ] || echo "${u}" > "${principals}/${u}"
+  done
+  chmod 755 "${principals}"
+  chmod 644 "${principals}"/*
+
+  # Settings go into drop-ins, not into sshd_config. sshd keeps the first value it
+  # reads, so the Include has to come before any setting in the main file.
+  mkdir -p /etc/ssh/sshd_config.d
+  grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config ||
+    sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+  cat > "${ca_conf}" <<CONF
+# UNP-9444: Vault SSH CA. A certificate may log in as an account only if it
+# carries one of the names listed in ${principals}/<account>.
+TrustedUserCAKeys ${ca}
+AuthorizedPrincipalsFile ${principals}/%u
+CONF
+  # No password logins over SSH. The file name sorts before the provider's
+  # 50-cloud-init.conf (Hetzner sets PasswordAuthentication yes there). The root
+  # password still works on the provider console.
+  cat > "${pw_conf}" <<CONF
+# UNP-9444: no password logins over SSH. root logs in with a Vault-signed
+# certificate or a key only.
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+CONF
+  chmod 644 "${ca_conf}" "${pw_conf}"
+
+  if ! sshd -t; then
+    echo "WARNING: sshd rejected the new settings; removing them"
+    rm -f "${ca_conf}" "${pw_conf}"
+    return 0
+  fi
   # On Ubuntu 24.04 the systemd unit is `ssh.service` (socket-activated); the
   # `sshd.service` alias from 20.04 is gone, so `restart sshd` exits non-zero
-  # and the new TrustedUserCAKeys line is never reloaded.
+  # and the new settings are never loaded.
   systemctl restart ssh
 }
 function vpn_protocol_enables() {
