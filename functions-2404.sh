@@ -167,6 +167,16 @@ CONF
     rm -f "${ca_conf}" "${pw_conf}"
     return 0
   fi
+  # Certificates are now the only way in, so drop any static key the cloud put in
+  # root's authorized_keys (DigitalOcean installs the account key on every droplet).
+  # A static key never expires and would outlive every certificate.
+  local ak
+  for ak in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2; do
+    if [ -s "${ak}" ]; then
+      echo "Removing $(grep -cvE '^[[:space:]]*(#|$)' "${ak}") static key(s) from ${ak}"
+      : > "${ak}"
+    fi
+  done
   # On Ubuntu 24.04 the systemd unit is `ssh.service` (socket-activated); the
   # `sshd.service` alias from 20.04 is gone, so `restart sshd` exits non-zero
   # and the new settings are never loaded.
